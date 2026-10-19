@@ -1,0 +1,30 @@
+# Known I/O APIs that can fail and should be logged upon error
+modules:
+  - requests
+  - httpx
+  - urllib
+  - aiohttp
+  - subprocess
+  - socket
+  - psycopg
+  - psycopg2
+  - redis
+  - boto3
+  - smtplib
+
+functions:
+  - open
+
+methods:
+  - read_text
+  - read_bytes
+  - write_text
+  - write_bytes
+  - execute
+  - commit
+  - get
+  - post
+  - put
+  - delete
+  - patch
+  - query
