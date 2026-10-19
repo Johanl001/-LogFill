@@ -1,0 +1,73 @@
+[project]
+name = "logfix"
+version = "0.1.0"
+description = "Missing-log detection and repair for Python repositories"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "typer>=0.12,<1",
+    "libcst>=1.5,<2",
+    "tree-sitter>=0.22,<1",
+    "tree-sitter-python>=0.22,<1",
+    "pyyaml>=6.0,<7",
+    "structlog>=24.0,<25",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<9",
+    "pytest-cov>=5.0,<6",
+    "hypothesis>=6.90,<7",
+    "ruff>=0.4,<1",
+    "mypy>=1.10,<2",
+    "pre-commit>=3.7,<4",
+]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["logfix", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "W", "C4", "PIE", "T20", "TID", "ARG", "PTH", "ERA", "PL", "TRY"]
+ignore = ["T201"]  # allow print in CLI
+preview = true
+
+[tool.ruff.format]
+quote-style = "single"
+indent-style = "space"
+skip-magic-trailing-comma = false
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
+disallow_any_generics = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = "."
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+strict = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-q --tb=short"
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.run]
+source = ["logfix"]
+omit = ["tests/*"]
+
+[tool.coverage.report]
+fail_under = 0
+precision = 2
