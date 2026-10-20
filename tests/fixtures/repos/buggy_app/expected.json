@@ -1,0 +1,29 @@
+[
+  {
+    "id": "d04536611dfafb8d09e328872c1e8ac6ad6dd19d",
+    "file": "app.py",
+    "qualified_name": "app.calculate",
+    "pattern": "swallowed_exception",
+    "anchor_line": 15,
+    "position": "before",
+    "rule_score": 0.95
+  },
+  {
+    "id": "1a5f99825c50f919e7f0c02a4a8089c35d6b07bb",
+    "file": "app.py",
+    "qualified_name": "app.fetch_remote",
+    "pattern": "unlogged_io_failure",
+    "anchor_line": 25,
+    "position": "before",
+    "rule_score": 0.9
+  },
+  {
+    "id": "96d6c0167099033a9068af1d7bdc606bc9aceaf7",
+    "file": "app.py",
+    "qualified_name": "app.get_item",
+    "pattern": "route_no_outcome",
+    "anchor_line": 32,
+    "position": "before",
+    "rule_score": 0.85
+  }
+]
