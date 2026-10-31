@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 from typing import Any
 
-import yaml  # type: ignore[import-untyped]
+import yaml
 
 from logfix.analysis.conventions import RepoConventions
 from logfix.analysis.existing_logs import is_log_call

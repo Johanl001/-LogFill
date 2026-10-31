@@ -1,22 +1,67 @@
 """LogFix CLI entry point."""
 
 import json
+import sys
 from pathlib import Path
 
 import typer
+from pydantic import ValidationError
 
 from logfix import __version__
-from logfix.analysis.conventions import detect_conventions
+from logfix.analysis.conventions import (
+    LoggingLibrary,
+    MessageStyle,
+    RepoConventions,
+    detect_conventions,
+)
 from logfix.analysis.index import parse_module
 from logfix.candidates.finder import find_candidates
 from logfix.candidates.models import Candidate
 from logfix.ingest.local import discover_files
+from logfix.patching.apply import apply_suggestion
+from logfix.validation.models import (
+    Suggestion,
+    ValidationContext,
+)
+from logfix.validation.pipeline import validate_suggestion
 
 app = typer.Typer(
     name='logfix',
     help='Missing-log detection and repair for Python repositories',
     add_completion=False,
 )
+
+
+def _read_suggestion(path: str) -> Suggestion:
+    """Read a Suggestion from a JSON file or from stdin ('-')."""
+    text = sys.stdin.read() if path == '-' else Path(path).read_text(encoding='utf-8')
+    try:
+        return Suggestion.model_validate_json(text)
+    except ValidationError as e:
+        typer.echo(f'Error: invalid suggestion JSON: {e}', err=True)
+        raise typer.Exit(code=2) from e
+
+
+def _read_conventions(raw: str) -> RepoConventions | None:
+    """Parse --conventions JSON into RepoConventions, or None when empty."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        typer.echo(f'Error: invalid --conventions JSON: {e}', err=True)
+        raise typer.Exit(code=2) from e
+    return RepoConventions(
+        library=LoggingLibrary(data.get('library', 'logging')),
+        logger_variable=str(data.get('logger_variable', 'logger')),
+        uses_getlogger_name=bool(data.get('uses_getlogger_name', True)),
+        message_style=MessageStyle(data.get('message_style', 'percent')),
+        uses_exc_info=bool(data.get('uses_exc_info', False)),
+        level_histogram={str(k): int(v) for k, v in data.get('level_histogram', {}).items()},
+        capitalization=bool(data.get('capitalization', True)),
+        trailing_period=bool(data.get('trailing_period', False)),
+        confidence=float(data.get('confidence', 1.0)),
+    )
 
 
 @app.command()
@@ -103,6 +148,119 @@ def fix(
     """Scan, suggest, validate, and patch missing logs."""
     typer.echo(f'Fixing {path} with {llm} (not implemented yet)')
     raise typer.Exit(code=3)
+
+
+@app.command(name='validate-suggestion')
+def validate_suggestion_command(  # noqa: PLR0913, PLR0917
+    source_file: Path = typer.Argument(..., help='Path to the Python source file'),
+    suggestion: str = typer.Argument(
+        ..., help='Path to suggestion JSON file, or "-" to read from stdin'
+    ),
+    anchor_line: int = typer.Argument(..., help='1-based line where the log would be inserted'),
+    pattern: str = typer.Option(
+        ..., '--pattern', '-p', help='Candidate pattern name (e.g. swallowed_exception)'
+    ),
+    conventions: str = typer.Option(
+        '', '--conventions', '-C', help='Repository conventions as JSON'
+    ),
+    format: str = typer.Option('text', '--format', '-f', help='Output format: text or json'),
+) -> None:
+    """Run all deterministic validators on a single suggestion and report the result."""
+    format_lower = format.lower()
+    if format_lower not in {'text', 'json'}:
+        typer.echo(f'Error: Unsupported format "{format}". Choose "text" or "json".', err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        source = source_file.read_text(encoding='utf-8')
+    except OSError as e:
+        typer.echo(f'Error reading source file: {e}', err=True)
+        raise typer.Exit(code=3) from e
+
+    suggestion_obj = _read_suggestion(suggestion)
+    module = parse_module(source=source, path=str(source_file))
+    ctx = ValidationContext(conventions=_read_conventions(conventions))
+
+    result = validate_suggestion(
+        suggestion_obj,
+        module,
+        anchor_line=anchor_line,
+        pattern=pattern,
+        ctx=ctx,
+    )
+
+    if format_lower == 'json':
+        typer.echo(json.dumps(result.model_dump(), indent=2))
+    else:
+        status = 'ACCEPTED' if result.accepted else 'REJECTED'
+        typer.echo(f'Suggestion {result.suggestion_id}: {status}')
+        for check in result.checks:
+            reason = f': {check.reason}' if check.reason else ''
+            typer.echo(f'  [{"PASS" if check.passed else "FAIL"}] {check.check}{reason}')
+
+    raise typer.Exit(code=0 if result.accepted else 1)
+
+
+@app.command(name='apply')
+def apply_command(  # noqa: PLR0913, PLR0917
+    source_file: Path = typer.Argument(..., help='Path to the Python source file'),
+    suggestion: str = typer.Argument(
+        ..., help='Path to suggestion JSON file, or "-" to read from stdin'
+    ),
+    anchor_line: int = typer.Argument(..., help='1-based line where the log would be inserted'),
+    position: str = typer.Option(
+        'before', '--position', help='Insert the log before or after the anchor statement'
+    ),
+    output: Path | None = typer.Option(
+        None, '--output', '-o', help='Write patched source to this file (default: stdout)'
+    ),
+    in_place: bool = typer.Option(
+        False, '--in-place', help='Overwrite the source file with the patched source'
+    ),
+    conventions: str = typer.Option(
+        '', '--conventions', '-C', help='Repository conventions as JSON'
+    ),
+) -> None:
+    """Apply a validated suggestion to a source file and emit the patched source."""
+    if position not in {'before', 'after'}:
+        typer.echo('Error: --position must be "before" or "after"', err=True)
+        raise typer.Exit(code=2)
+    if output is not None and in_place:
+        typer.echo('Error: use either --output or --in-place, not both', err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        source = source_file.read_text(encoding='utf-8')
+    except OSError as e:
+        typer.echo(f'Error reading source file: {e}', err=True)
+        raise typer.Exit(code=3) from e
+
+    suggestion_obj = _read_suggestion(suggestion)
+    patched, record = apply_suggestion(
+        source,
+        suggestion_obj,
+        anchor_line=anchor_line,
+        position=position,
+        conventions=_read_conventions(conventions),
+    )
+
+    if in_place:
+        source_file.write_text(patched, encoding='utf-8')
+        destination = str(source_file)
+    elif output is not None:
+        output.write_text(patched, encoding='utf-8')
+        destination = str(output)
+    else:
+        sys.stdout.write(patched)
+        destination = 'stdout'
+
+    added = ', '.join(str(n) for n in record.lines_added) or 'none'
+    typer.echo(
+        f'Applied={record.applied}, lines_added=[{added}], destination={destination}', err=True
+    )
+    if record.diff:
+        typer.echo('--- diff ---', err=True)
+        typer.echo(record.diff.rstrip('\n'), err=True)
 
 
 @app.command()

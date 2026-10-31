@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pathspec
-import yaml  # type: ignore
+import yaml
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,32 @@
+# Level policy mapping pattern to allowed log levels
+version: 1
+patterns:
+  swallowed_exception:
+    allowed_levels:
+      - error
+      - exception
+      - warning
+  unlogged_io_failure:
+    allowed_levels:
+      - error
+      - exception
+      - warning
+  route_no_outcome:
+    allowed_levels:
+      - info
+      - warning
+      - error
+  retry_no_trace:
+    allowed_levels:
+      - warning
+      - info
+      - debug
+  decision_no_trace:
+    allowed_levels:
+      - info
+      - debug
+  error_return_no_reason:
+    allowed_levels:
+      - warning
+      - error
+      - debug
