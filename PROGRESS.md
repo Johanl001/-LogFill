@@ -3,7 +3,7 @@
 ## Status
 - Current phase: 2 (validators and patcher)
 - Phase status: complete
-- Last green commit: 863cb95; working tree (all phase 2 files) green and ready to commit
+- Last green commit: 8791257 (phase2/validators-patcher)
 - Date of last session: 2026-10-31
 
 ## Phase checklist
