@@ -14,10 +14,13 @@ from logfix.analysis.conventions import (
     RepoConventions,
     detect_conventions,
 )
-from logfix.analysis.index import parse_module
+from logfix.analysis.index import ParsedModule, parse_module
 from logfix.candidates.finder import find_candidates
 from logfix.candidates.models import Candidate
+from logfix.generation.context import GenerationContext, build_context
+from logfix.generation.generate import generate_suggestions
 from logfix.ingest.local import discover_files
+from logfix.llm.client import build_client
 from logfix.patching.apply import apply_suggestion
 from logfix.validation.models import (
     Suggestion,
@@ -261,6 +264,202 @@ def apply_command(  # noqa: PLR0913, PLR0917
     if record.diff:
         typer.echo('--- diff ---', err=True)
         typer.echo(record.diff.rstrip('\n'), err=True)
+
+
+def _build_modules(path: Path) -> list[ParsedModule]:
+    """Parse all Python source files under ``path`` into modules."""
+    try:
+        source_files = discover_files(path)
+    except Exception as e:
+        typer.echo(f'Error discovering files: {e}', err=True)
+        raise typer.Exit(code=3) from e
+
+    py_files = [f for f in source_files if f.relative_path.endswith('.py')]
+    modules: list[ParsedModule] = []
+    for f in py_files:
+        mod = parse_module(source=f.text, path=f.relative_path)
+        modules.append(mod)
+    return modules
+
+
+def _collect_candidates(
+    modules: list[ParsedModule],
+    conventions: RepoConventions,
+    max_logs_per_file: int,
+) -> list[tuple[Candidate, ParsedModule]]:
+    """Find candidates across modules, dedupe, and cap per-file count."""
+    seen: set[tuple[str, int]] = set()
+    candidate_modules: list[tuple[Candidate, ParsedModule]] = []
+    for mod in modules:
+        if mod.tree is None:
+            continue
+        cands, _warns = find_candidates(mod, conventions=conventions)
+        for c in cands:
+            key = (c.file, c.anchor_line)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate_modules.append((c, mod))
+
+    candidate_modules.sort(key=lambda x: (x[0].file, x[0].anchor_line, x[0].pattern.value))
+
+    per_file_counts: dict[str, int] = {}
+    limited: list[tuple[Candidate, ParsedModule]] = []
+    for cand, mod in candidate_modules:
+        if per_file_counts.get(cand.file, 0) >= max_logs_per_file:
+            continue
+        per_file_counts[cand.file] = per_file_counts.get(cand.file, 0) + 1
+        limited.append((cand, mod))
+    return limited
+
+
+def _build_contexts(
+    limited: list[tuple[Candidate, ParsedModule]],
+    conventions: RepoConventions,
+    token_budget: int | None,
+) -> tuple[
+    list[GenerationContext],
+    list[tuple[Candidate, ParsedModule]],
+    dict[str, str],
+]:
+    """Build generation contexts (redacts secrets; None => skip)."""
+    contexts: list[GenerationContext] = []
+    context_candidates: list[tuple[Candidate, ParsedModule]] = []
+    skipped_reasons: dict[str, str] = {}
+    for cand, mod in limited:
+        ctx = build_context(cand, mod, conventions, token_budget=token_budget)
+        if ctx is None:
+            skipped_reasons[cand.id] = 'skipped: secret redaction or context build failed'
+            continue
+        contexts.append(ctx)
+        context_candidates.append((cand, mod))
+    return contexts, context_candidates, skipped_reasons
+
+
+def _validate_one(
+    cand: Candidate,
+    mod: ParsedModule,
+    suggestion: Suggestion,
+    conventions: RepoConventions,
+    per_file_accepted: dict[str, int],
+) -> tuple[bool, str | None]:
+    """Validate ``suggestion`` against ``mod``; return (accepted, reason)."""
+    source = '\n'.join(mod.source_lines) if mod.source_lines else None
+    patched_source = None
+    if source is not None:
+        patched, _record = apply_suggestion(
+            source,
+            suggestion,
+            anchor_line=cand.anchor_line,
+            position=cand.position,
+            conventions=conventions,
+        )
+        patched_source = patched
+
+    ctx_validation = ValidationContext(
+        original_source=source,
+        patched_source=patched_source,
+        conventions=conventions,
+        file_suggestion_count=per_file_accepted.get(cand.file, 0),
+    )
+
+    validation_result = validate_suggestion(
+        suggestion,
+        mod,
+        anchor_line=cand.anchor_line,
+        pattern=cand.pattern.value,
+        ctx=ctx_validation,
+    )
+
+    if validation_result.accepted:
+        return True, None
+    failed = [c for c in validation_result.checks if not c.passed]
+    reasons = '; '.join(c.reason or c.check for c in failed)
+    return False, reasons or 'validation failed'
+
+
+def _report(
+    accepted: list[tuple[Candidate, Suggestion]],
+    rejected: list[tuple[Candidate, str]],
+    skipped_reasons: dict[str, str],
+    context_candidates: list[tuple[Candidate, ParsedModule]],
+) -> None:
+    """Print accepted/rejected/skipped suggestions."""
+    total = len(accepted) + len(rejected) + len(skipped_reasons)
+    typer.echo(f'Generated {total} suggestion(s):')
+    for cand, suggestion in accepted:
+        typer.echo(
+            f'  ACCEPTED {cand.file}:{cand.anchor_line} [{cand.pattern.value}] '
+            f'{suggestion.level}: {suggestion.message_template}'
+        )
+    for cand, reason in rejected:
+        typer.echo(f'  REJECTED {cand.file}:{cand.anchor_line} [{cand.pattern.value}]: {reason}')
+    for cand, _mod in context_candidates:
+        cid = cand.id
+        if cid in skipped_reasons:
+            typer.echo(
+                f'  SKIPPED  {cand.file}:{cand.anchor_line} '
+                f'[{cand.pattern.value}]: {skipped_reasons[cid]}'
+            )
+
+
+@app.command()
+def suggest(
+    path: str = typer.Argument(..., help='Path to repository'),
+    llm: str = typer.Option('fake', '--llm', help='LLM backend: fake, ollama, or hosted'),
+    max_logs_per_file: int = typer.Option(
+        5, '--max-logs-per-file', help='Max logs to add per file'
+    ),
+    max_workers: int = typer.Option(4, '--max-workers', help='Max concurrent LLM calls'),
+    token_budget: int | None = typer.Option(
+        None, '--token-budget', help='Token budget per context'
+    ),
+) -> None:
+    """Scan, generate suggestions, validate, and report missing logs."""
+    target_path = Path(path)
+    if not target_path.exists():
+        typer.echo(f'Error: Path does not exist: {path}', err=True)
+        raise typer.Exit(code=2)
+
+    modules = _build_modules(target_path)
+    conventions = detect_conventions(modules)
+    limited = _collect_candidates(modules, conventions, max_logs_per_file)
+
+    client = build_client(llm)
+
+    contexts, context_candidates, skipped_reasons = _build_contexts(
+        limited, conventions, token_budget
+    )
+
+    results = generate_suggestions(contexts, client, max_workers=max_workers)
+
+    accepted: list[tuple[Candidate, Suggestion]] = []
+    rejected: list[tuple[Candidate, str]] = []
+    per_file_accepted: dict[str, int] = {}
+
+    for (cand, mod), result in zip(context_candidates, results):
+        if result.skipped:
+            skipped_reasons[cand.id] = result.skip_reason or 'model signaled skip'
+            continue
+        if result.error:
+            rejected.append((cand, result.error))
+            continue
+        if result.suggestion is None:
+            rejected.append((cand, 'no suggestion produced'))
+            continue
+
+        accepted_flag, reason = _validate_one(
+            cand, mod, result.suggestion, conventions, per_file_accepted
+        )
+        if accepted_flag:
+            accepted.append((cand, result.suggestion))
+            per_file_accepted[cand.file] = per_file_accepted.get(cand.file, 0) + 1
+        else:
+            rejected.append((cand, reason or 'validation failed'))
+
+    _report(accepted, rejected, skipped_reasons, context_candidates)
+
+    raise typer.Exit(code=0 if not rejected else 1)
 
 
 @app.command()
