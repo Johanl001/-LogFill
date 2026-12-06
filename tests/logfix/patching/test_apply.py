@@ -1,6 +1,12 @@
 """Behavior tests for the libcst-based patcher (logfix/patching/apply.py)."""
 
-from logfix.patching.apply import apply_suggestion, apply_suggestions
+from logfix.analysis.conventions import LoggingLibrary, RepoConventions
+from logfix.patching.apply import (
+    ApplyResult,
+    _apply_suggestion,  # noqa: PLC2701 - testing private patcher API directly
+    apply_suggestions,
+    validate_and_apply,
+)
 from logfix.validation.ast_invariant import check_ast_invariant
 from logfix.validation.models import Suggestion
 
@@ -31,7 +37,7 @@ def _assert_log_position(patched: str, anchor_text: str, before: bool) -> None:
 
 def test_insert_before_anchor_adds_boilerplate_and_log() -> None:
     source = 'def foo(x):\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=1, position='before'
     )
     assert record.applied
@@ -43,7 +49,7 @@ def test_insert_before_anchor_adds_boilerplate_and_log() -> None:
 
 def test_insert_after_anchor() -> None:
     source = 'def foo(x):\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=1, position='after'
     )
     assert record.applied
@@ -54,7 +60,7 @@ def test_insert_after_anchor() -> None:
 
 def test_existing_logger_skips_boilerplate() -> None:
     source = 'import logging\nlogger = logging.getLogger(__name__)\ndef foo(x):\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=4, position='before'
     )
     assert record.applied
@@ -66,7 +72,7 @@ def test_existing_logger_skips_boilerplate() -> None:
 
 def test_insert_inside_function_body() -> None:
     source = 'def foo(x):\n    y = 1\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x', 'y']), anchor_line=3, position='after'
     )
     assert record.applied
@@ -76,7 +82,7 @@ def test_insert_inside_function_body() -> None:
 
 def test_no_trailing_newline() -> None:
     source = 'def foo(x):\n    pass'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=1, position='before'
     )
     assert record.applied
@@ -87,7 +93,7 @@ def test_no_trailing_newline() -> None:
 
 def test_crlf_line_endings() -> None:
     source = 'def foo(x):\r\n    pass\r\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=2, position='before'
     )
     assert record.applied
@@ -97,7 +103,7 @@ def test_crlf_line_endings() -> None:
 
 def test_decorated_function() -> None:
     source = '@decorator\ndef foo(x):\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=2, position='before'
     )
     assert record.applied
@@ -107,7 +113,7 @@ def test_decorated_function() -> None:
 
 def test_async_function() -> None:
     source = 'async def foo(x):\n    pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=1, position='before'
     )
     assert record.applied
@@ -117,7 +123,7 @@ def test_async_function() -> None:
 
 def test_nested_function() -> None:
     source = 'def outer():\n    def inner(x):\n        pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=3, position='before'
     )
     assert record.applied
@@ -129,7 +135,7 @@ def test_nested_function() -> None:
 
 def test_match_statement() -> None:
     source = 'match x:\n    case 1:\n        pass\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=['x']), anchor_line=3, position='before'
     )
     assert record.applied
@@ -139,7 +145,7 @@ def test_match_statement() -> None:
 
 def test_docstring_only_module() -> None:
     source = '"""Module docstring."""\n'
-    patched, record = apply_suggestion(
+    patched, record = _apply_suggestion(
         source, _suggestion(variables=[]), anchor_line=1, position='before'
     )
     assert record.applied
@@ -162,3 +168,104 @@ def test_multiple_suggestions_bottom_to_top() -> None:
     db_idx = patched.index('def b(items):')
     assert a_idx < da_idx < db_idx < b_idx
     assert check_ast_invariant(source, patched).passed
+
+
+def _conventions() -> RepoConventions:
+    return RepoConventions(library=LoggingLibrary.LOGGING, logger_variable='logger')
+
+
+def test_validate_and_apply_accepts_valid_suggestion() -> None:
+    source = 'def foo(x):\n    pass\n'
+    suggestion = _suggestion(level='error', variables=['x'])
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert isinstance(result, ApplyResult)
+    assert result.accepted is True
+    assert result.patched_source is not None
+    assert result.record is not None
+    assert result.record.applied
+    assert 'logger.error("Entry: %s", x)' in result.patched_source
+
+
+def test_validate_and_apply_rejects_invalid_level() -> None:
+    source = 'def foo(x):\n    pass\n'
+    suggestion = _suggestion(level='trace')
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert result.accepted is False
+    assert result.rejection_reasons is not None
+    assert len(result.rejection_reasons) > 0
+
+
+def test_validate_and_apply_rejects_placeholder_mismatch() -> None:
+    source = 'def foo(x):\n    pass\n'
+    suggestion = _suggestion(level='error', message_template='Entry: %s %s', variables=['x'])
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert result.accepted is False
+    assert result.rejection_reasons is not None
+    assert 'Placeholder count mismatch' in result.rejection_reasons[0]
+
+
+def test_validate_and_apply_rejects_secret_variable() -> None:
+    source = 'def foo(password):\n    pass\n'
+    suggestion = _suggestion(level='error', variables=['password'])
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert result.accepted is False
+    assert result.rejection_reasons is not None
+
+
+def test_validate_and_apply_rejects_unbound_variable() -> None:
+    source = 'def foo(x):\n    pass\n'
+    suggestion = _suggestion(level='error', variables=['undefined_var'])
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert result.accepted is False
+    assert result.rejection_reasons is not None
+
+
+def test_validate_and_apply_returns_validation_result() -> None:
+    source = 'def foo(x):\n    pass\n'
+    suggestion = _suggestion(level='error', variables=['x'])
+    result = validate_and_apply(
+        source,
+        suggestion,
+        anchor_line=2,
+        pattern='swallowed_exception',
+        position='before',
+        conventions=_conventions(),
+    )
+    assert result.validation_result is not None
+    assert result.validation_result.accepted is True
+    assert len(result.validation_result.checks) > 0

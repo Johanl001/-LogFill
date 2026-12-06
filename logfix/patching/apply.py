@@ -2,6 +2,11 @@
 
 Inserts statements only — never deletes or modifies existing statements.
 Formatting and comments are preserved via libcst's concrete syntax tree.
+
+Public entry point is :func:`validate_and_apply`, which runs every
+deterministic validator before writing. Raw patching
+(:func:`_apply_suggestion`) is private and must not be called directly by
+CLI or library consumers.
 """
 
 from __future__ import annotations
@@ -16,8 +21,14 @@ from libcst import metadata
 from libcst.helpers import get_full_name_for_node, get_node_fields
 
 from logfix.analysis.conventions import RepoConventions
+from logfix.analysis.index import parse_module
 from logfix.patching.models import PatchRecord
-from logfix.validation.models import Suggestion
+from logfix.validation.models import (
+    Suggestion,
+    ValidationContext,
+    ValidationResult,
+)
+from logfix.validation.pipeline import validate_suggestion
 
 _CONTAINER_FIELDS = ('body', 'orelse', 'finalbody')
 
@@ -296,7 +307,22 @@ def _rebuild_with_insertion(
     return new_node
 
 
-def apply_suggestion(
+@dataclass(frozen=True)
+class ApplyResult:
+    """Result of ``validate_and_apply``.
+
+    `accepted` is True only when every validator passes. When rejected,
+    `rejection_reasons` lists why and no file is written.
+    """
+
+    accepted: bool
+    patched_source: str | None = None
+    record: PatchRecord | None = None
+    rejection_reasons: list[str] | None = None
+    validation_result: ValidationResult | None = None
+
+
+def _apply_suggestion(  # noqa: PLR0913
     source: str,
     suggestion: Suggestion,
     anchor_line: int,
@@ -304,6 +330,9 @@ def apply_suggestion(
     conventions: RepoConventions | None = None,
 ) -> tuple[str, PatchRecord]:
     """Apply a single suggestion to source, returning (patched_source, PatchRecord).
+
+    Private implementation detail — use :func:`validate_and_apply` instead,
+    which runs every validator before writing.
 
     Inserts a log statement at anchor_line (before or after the statement
     on that line), adding logger boilerplate if the module has no logger.
@@ -394,6 +423,90 @@ def _added_line_numbers(diff: str) -> list[int]:
     return added
 
 
+def validate_and_apply(  # noqa: PLR0913
+    source: str,
+    suggestion: Suggestion,
+    anchor_line: int,
+    pattern: str,
+    *,
+    position: str = 'before',
+    conventions: RepoConventions | None = None,
+    ctx: ValidationContext | None = None,
+) -> ApplyResult:
+    """Enforced API: patch only when every validator passes.
+
+    Generates the candidate patch, runs all deterministic checks on the
+    original and patched source, and rejects before writing. Both CLI and
+    library callers must use this instead of calling ``_apply_suggestion``
+    directly.
+
+    Returns an :class:`ApplyResult` with ``accepted=True`` and the patched
+    source when all checks pass, or ``accepted=False`` with rejection
+    reasons otherwise.
+    """
+    context = ctx or ValidationContext(conventions=conventions)
+
+    # Parse original source for validation context (must parse before patching).
+    # Most checks (scope, duplicates, noise) need the ORIGINAL module so that
+    # anchor_line refers to the correct line numbers before boilerplate shifts them.
+    try:
+        original_module = parse_module(source=source, path='<source>')
+    except Exception as e:
+        return ApplyResult(
+            accepted=False,
+            rejection_reasons=[f'Failed to parse original source: {e}'],
+        )
+
+    # Generate the candidate patch.
+    try:
+        patched_source, record = _apply_suggestion(
+            source,
+            suggestion,
+            anchor_line=anchor_line,
+            position=position,
+            conventions=conventions,
+        )
+    except Exception as e:
+        return ApplyResult(
+            accepted=False,
+            rejection_reasons=[f'Patch generation failed: {e}'],
+        )
+
+    # Build full validation context with original + patched source.
+    # Patched source is used by parses and ast_invariant checks only.
+    context.original_source = source
+    context.patched_source = patched_source
+    context.conventions = conventions or context.conventions
+
+    # Run every deterministic validator against the original module (line numbers
+    # match the original source) with patched source available via context.
+    validation = validate_suggestion(
+        suggestion,
+        original_module,
+        anchor_line=anchor_line,
+        pattern=pattern,
+        ctx=context,
+    )
+
+    if not validation.accepted:
+        failed = [c for c in validation.checks if not c.passed]
+        reasons = '; '.join(c.reason or c.check for c in failed)
+        return ApplyResult(
+            accepted=False,
+            patched_source=patched_source,
+            record=record,
+            rejection_reasons=[reasons or 'validation failed'],
+            validation_result=validation,
+        )
+
+    return ApplyResult(
+        accepted=True,
+        patched_source=patched_source,
+        record=record,
+        validation_result=validation,
+    )
+
+
 def apply_suggestions(
     source: str,
     suggestions: list[tuple[Suggestion, int, str, RepoConventions | None]],
@@ -416,7 +529,7 @@ def apply_suggestions(
 
     for suggestion, anchor_line, position, conventions in sorted_suggestions:
         current_anchor = anchor_line + line_offset
-        patched, record = apply_suggestion(
+        patched, record = _apply_suggestion(
             current_source, suggestion, current_anchor, position, conventions
         )
         # Added lines at or above the current anchor shift all lower anchors;

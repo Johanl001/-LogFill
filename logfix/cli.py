@@ -21,7 +21,7 @@ from logfix.generation.context import GenerationContext, build_context
 from logfix.generation.generate import generate_suggestions
 from logfix.ingest.local import discover_files
 from logfix.llm.client import build_client
-from logfix.patching.apply import apply_suggestion
+from logfix.patching.apply import validate_and_apply
 from logfix.validation.models import (
     Suggestion,
     ValidationContext,
@@ -214,6 +214,9 @@ def apply_command(  # noqa: PLR0913, PLR0917
     position: str = typer.Option(
         'before', '--position', help='Insert the log before or after the anchor statement'
     ),
+    pattern: str = typer.Option(
+        ..., '--pattern', '-p', help='Candidate pattern name (e.g. swallowed_exception)'
+    ),
     output: Path | None = typer.Option(
         None, '--output', '-o', help='Write patched source to this file (default: stdout)'
     ),
@@ -239,13 +242,24 @@ def apply_command(  # noqa: PLR0913, PLR0917
         raise typer.Exit(code=3) from e
 
     suggestion_obj = _read_suggestion(suggestion)
-    patched, record = apply_suggestion(
+    conventions_obj = _read_conventions(conventions)
+    result = validate_and_apply(
         source,
         suggestion_obj,
         anchor_line=anchor_line,
+        pattern=pattern,
         position=position,
-        conventions=_read_conventions(conventions),
+        conventions=conventions_obj,
     )
+
+    if not result.accepted:
+        typer.echo(f'REJECTED: {result.rejection_reasons}', err=True)
+        raise typer.Exit(code=1)
+
+    assert result.patched_source is not None
+    assert result.record is not None
+    patched = result.patched_source
+    record = result.record
 
     if in_place:
         source_file.write_text(patched, encoding='utf-8')
@@ -343,39 +357,32 @@ def _validate_one(
     conventions: RepoConventions,
     per_file_accepted: dict[str, int],
 ) -> tuple[bool, str | None]:
-    """Validate ``suggestion`` against ``mod``; return (accepted, reason)."""
+    """Validate ``suggestion`` against ``mod``; return (accepted, reason).
+
+    Uses the enforced ``validate_and_apply`` API so no patch is ever
+    written without every validator passing.
+    """
     source = '\n'.join(mod.source_lines) if mod.source_lines else None
-    patched_source = None
-    if source is not None:
-        patched, _record = apply_suggestion(
-            source,
-            suggestion,
-            anchor_line=cand.anchor_line,
-            position=cand.position,
-            conventions=conventions,
-        )
-        patched_source = patched
+    if source is None:
+        return False, 'no source available'
 
-    ctx_validation = ValidationContext(
-        original_source=source,
-        patched_source=patched_source,
-        conventions=conventions,
-        file_suggestion_count=per_file_accepted.get(cand.file, 0),
-    )
-
-    validation_result = validate_suggestion(
+    result = validate_and_apply(
+        source,
         suggestion,
-        mod,
         anchor_line=cand.anchor_line,
         pattern=cand.pattern.value,
-        ctx=ctx_validation,
+        position=cand.position,
+        conventions=conventions,
+        ctx=ValidationContext(
+            original_source=source,
+            conventions=conventions,
+            file_suggestion_count=per_file_accepted.get(cand.file, 0),
+        ),
     )
 
-    if validation_result.accepted:
+    if result.accepted:
         return True, None
-    failed = [c for c in validation_result.checks if not c.passed]
-    reasons = '; '.join(c.reason or c.check for c in failed)
-    return False, reasons or 'validation failed'
+    return False, (result.rejection_reasons or ['validation failed'])[0]
 
 
 def _report(
