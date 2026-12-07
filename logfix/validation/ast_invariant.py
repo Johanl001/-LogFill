@@ -57,6 +57,12 @@ class StripLoggingTransformer(ast.NodeTransformer):
         node.names = filtered_names
         return node
 
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.AST | None:
+        """Strip logging imports brought in via ``from X import ...``."""
+        if node.module in {'logging', 'structlog', 'loguru'}:
+            return None
+        return self.generic_visit(node)
+
 
 def check_ast_invariant(
     original_source: str,

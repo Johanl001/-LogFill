@@ -121,22 +121,56 @@ def _find_statement_container(module: cst.Module, target_line: int) -> _Statemen
     return _StatementLocation(root, best[1], best[2], best[3], best[4], best[5])
 
 
-def _has_logger(module: cst.Module, logger_name: str = 'logger') -> bool:
-    """Return True if the module defines a logger variable at module scope."""
+def _has_logger(
+    module: cst.Module, logger_name: str = 'logger', library: str = 'logging'
+) -> bool:
+    """Return True if the module defines a logger variable at module scope.
+
+    Only top-level assignments count: a logger assigned inside a function body
+    is not a module-level logger and must not suppress boilerplate insertion.
+    The assigned value is checked against the configured logger library so a
+    coincidentally-named local variable does not masquerade as a logger.
+    """
 
     class _LoggerFinder(cst.CSTVisitor):
         def __init__(self) -> None:
             self.found = False
 
+        def visit_FunctionDef(self, node: cst.FunctionDef) -> bool | None:  # noqa: PLR6301, ARG002
+            # libcst visitor override: do not descend into function bodies.
+            return False
+
         def visit_Assign(self, node: cst.Assign) -> bool | None:
             for target in node.targets:
-                if isinstance(target.target, cst.Name) and target.target.value == logger_name:
+                if (
+                    isinstance(target.target, cst.Name)
+                    and target.target.value == logger_name
+                    and _looks_like_logger_assignment(node.value, library)
+                ):
                     self.found = True
             return None
 
     finder = _LoggerFinder()
     module.visit(finder)
     return finder.found
+
+
+def _looks_like_logger_assignment(value: cst.CSTNode, library: str) -> bool:
+    """Return True if `value` looks like a logger instantiation for `library`."""
+    if library == 'loguru':
+        # loguru binds `logger` via `from loguru import logger` or `logger = logger`.
+        return isinstance(value, (cst.Call, cst.Name))
+    if not isinstance(value, cst.Call):
+        return False
+    func = value.func
+    if not isinstance(func, cst.Attribute):
+        return False
+    attr = func.attr.value if isinstance(func.attr, cst.Name) else str(func.attr)
+    if library == 'logging':
+        return attr == 'getLogger'
+    if library == 'structlog':
+        return attr == 'get_logger'
+    return False
 
 
 def _make_log_call(
@@ -153,9 +187,11 @@ def _make_log_call(
     return cst.Call(func=func, args=args)
 
 
-def _make_log_expr(level: str, message_template: str, variables: list[str]) -> cst.Expr:
+def _make_log_expr(
+    level: str, message_template: str, variables: list[str], logger_name: str = 'logger'
+) -> cst.Expr:
     """Build an Expr statement wrapping a logging call."""
-    call = _make_log_call(level, message_template, variables)
+    call = _make_log_call(level, message_template, variables, logger_name=logger_name)
     return cst.Expr(value=call)
 
 
@@ -208,16 +244,18 @@ def _logger_boilerplate(
         import_stmt = cst.parse_statement('import structlog')
         assign_stmt = cst.parse_statement(f'{logger_var} = structlog.get_logger()')
     elif lib == 'loguru':
+        # `from loguru import logger` already binds `logger` in the module
+        # namespace, so no separate assignment is needed.
         import_stmt = cst.parse_statement('from loguru import logger')
-        assign_stmt = cst.parse_statement(f'{logger_var} = logger')
+        assign_stmt = None
     else:
         import_stmt = cst.parse_statement('import logging')
         assign_stmt = cst.parse_statement(f'{logger_var} = logging.getLogger(__name__)')
 
-    return [
-        _wrap_as_simple_statement(import_stmt),
-        _wrap_as_simple_statement(assign_stmt),
-    ]
+    statements = [_wrap_as_simple_statement(import_stmt)]
+    if assign_stmt is not None:
+        statements.append(_wrap_as_simple_statement(assign_stmt))
+    return statements
 
 
 def _find_insertion_point_for_boilerplate(module: cst.Module) -> int:
@@ -347,17 +385,21 @@ def _apply_suggestion(  # noqa: PLR0913
     # All nodes below belong to the metadata wrapper's copy of the tree.
     location = _find_statement_container(module, anchor_line)
 
+    # Check which logger variable the repo uses so the inserted call matches it.
+    logger_name = conventions.logger_variable if conventions else 'logger'
+    library = conventions.library.value if conventions else 'logging'
+
     # Build the log statement
     log_expr = _make_log_expr(
         suggestion.level,
         suggestion.message_template,
         suggestion.variables,
+        logger_name=logger_name,
     )
 
     # Check if logger exists; add boilerplate if not
-    logger_name = conventions.logger_variable if conventions else 'logger'
     boilerplate: list[cst.SimpleStatementLine] = []
-    if not _has_logger(module, logger_name):
+    if not _has_logger(module, logger_name, library=library):
         boilerplate = _logger_boilerplate(conventions)
 
     bp_index = _find_insertion_point_for_boilerplate(location.root) if boilerplate else 0
@@ -509,34 +551,87 @@ def validate_and_apply(  # noqa: PLR0913
 
 def apply_suggestions(
     source: str,
-    suggestions: list[tuple[Suggestion, int, str, RepoConventions | None]],
+    suggestions: list[tuple[Suggestion, int, str, RepoConventions | None, str]],
 ) -> tuple[str, list[PatchRecord]]:
     """Apply multiple suggestions to a single source file.
 
-    Suggestions are applied bottom-to-top (highest anchor_line first) so
-    that line numbers remain valid across insertions. Each tuple is
-    (suggestion, anchor_line, position, conventions).
+    Each suggestion is validated against the *original* source module (so
+    scope/duplicates/noise checks see the file before any patches) and then
+    applied to the progressively patched source. Rejected suggestions are
+    skipped (not applied) but still recorded with ``applied=False``.
+
+    Each tuple is ``(suggestion, anchor_line, position, conventions, pattern)``.
+    Suggestions are applied bottom-to-top (highest anchor_line first) so that
+    line numbers remain valid across insertions.
     """
     records: list[PatchRecord] = []
     current_source = source
 
-    # Sort by anchor_line descending for bottom-to-top application.
-    # Lines inserted above a not-yet-processed anchor (boilerplate at the top
-    # of the file, and earlier insertions at higher anchors) shift line
-    # numbers, so track a running offset and re-anchor each suggestion.
+    # Parse the original module once so all validations see the unpatched
+    # file. Using current_source here would let previously applied patches
+    # leak into later validations (e.g. a log added for def b would look like
+    # a duplicate when validating def a).
+    original_module = parse_module(source=source, path='<source>')
+
     line_offset = 0
     sorted_suggestions = sorted(suggestions, key=lambda t: t[1], reverse=True)
 
-    for suggestion, anchor_line, position, conventions in sorted_suggestions:
+    for suggestion, anchor_line, position, conventions, pattern in sorted_suggestions:
         current_anchor = anchor_line + line_offset
-        patched, record = _apply_suggestion(
-            current_source, suggestion, current_anchor, position, conventions
+
+        # Generate the candidate patch against the current (progressively
+        # patched) source so insertions land at the right line.
+        try:
+            patched_source, record = _apply_suggestion(
+                current_source, suggestion, current_anchor, position, conventions
+            )
+        except Exception as e:
+            records.append(
+                PatchRecord(
+                    suggestion_id=suggestion.candidate_id,
+                    file_path='<rejected>',
+                    applied=False,
+                    rejection_reason=f'Patch generation failed: {e}',
+                )
+            )
+            continue
+
+        # Validate against the original module with the candidate patched
+        # source available for parses and ast_invariant checks.
+        ctx = ValidationContext(
+            original_source=source,
+            patched_source=patched_source,
+            conventions=conventions,
+            file_suggestion_count=0,
         )
-        # Added lines at or above the current anchor shift all lower anchors;
-        # the log statement itself sits at/above current_anchor, so count all
-        # added lines up to and including current_anchor.
-        line_offset += sum(1 for added_line in record.lines_added if added_line <= current_anchor)
-        current_source = patched
-        records.append(record)
+        validation = validate_suggestion(
+            suggestion,
+            original_module,
+            anchor_line=anchor_line,
+            pattern=pattern,
+            ctx=ctx,
+        )
+
+        if validation.accepted:
+            current_source = patched_source
+            records.append(record)
+            # Added lines at or above the current anchor shift all lower anchors;
+            # the log statement itself sits at/above current_anchor, so count all
+            # added lines up to and including current_anchor.
+            line_offset += sum(
+                1 for added_line in record.lines_added if added_line <= current_anchor
+            )
+        else:
+            failed = [c for c in validation.checks if not c.passed]
+            records.append(
+                PatchRecord(
+                    suggestion_id=suggestion.candidate_id,
+                    file_path='<rejected>',
+                    applied=False,
+                    rejection_reason=(
+                        (failed[0].reason or failed[0].check) if failed else 'validation failed'
+                    ),
+                )
+            )
 
     return current_source, records

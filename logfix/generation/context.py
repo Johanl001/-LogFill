@@ -90,6 +90,17 @@ def scan_and_redact(text: str) -> tuple[str, bool]:
     return result, had_redaction
 
 
+def _redact_list(strings: list[str]) -> tuple[list[str], bool]:
+    """Redact every string in ``strings``, returning ``(redacted, had_redaction)``."""
+    redacted: list[str] = []
+    had_redaction = False
+    for text in strings:
+        clean, hit = scan_and_redact(text)
+        redacted.append(clean)
+        had_redaction = had_redaction or hit
+    return redacted, had_redaction
+
+
 # ---------------------------------------------------------------------------
 # Context model
 # ---------------------------------------------------------------------------
@@ -144,11 +155,20 @@ class GenerationContext:
 
 
 def _enclosing_function(module: ParsedModule, anchor_line: int) -> FunctionInfo | None:
-    """Return the function whose span contains ``anchor_line``."""
+    """Return the innermost function whose span contains ``anchor_line``.
+
+    An outer function's range also encloses any nested functions, so prefer
+    the function with the smallest span containing the anchor.
+    """
+    best: FunctionInfo | None = None
+    best_span: int | None = None
     for fn in module.functions:
         if fn.start_line <= anchor_line <= fn.end_line:
-            return fn
-    return None
+            span = fn.end_line - fn.start_line
+            if best_span is None or span < best_span:
+                best = fn
+                best_span = span
+    return best
 
 
 def _source_lines(lines: list[str], start: int, end: int) -> str:
@@ -257,21 +277,26 @@ def build_context(
 
     function_source = _source_lines(module.source_lines, fn.start_line, fn.end_line)
 
-    # Secret scan: if redaction touches the function source, skip the candidate.
-    redacted_source, fn_redacted = scan_and_redact(function_source)
-    if fn_redacted:
+    # Secret scan every field that will be sent to the model. If redaction
+    # touches any of them, skip the candidate so no secrets reach the LLM.
+    function_source, had_redaction = scan_and_redact(function_source)
+    if had_redaction:
         return None
-    function_source = redacted_source
 
     # Anchor context (lines around the insertion point).
-    anchor_raw = _source_lines(
-        module.source_lines,
-        max(1, candidate.anchor_line - 3),
-        candidate.anchor_line + 2,
+    anchor_context, _ = scan_and_redact(
+        _source_lines(
+            module.source_lines,
+            max(1, candidate.anchor_line - 3),
+            candidate.anchor_line + 2,
+        )
     )
-    anchor_context, _ = scan_and_redact(anchor_raw)
 
     callee_signatures, callee_docstrings = _resolve_callees(module, fn)
+    callee_signatures, hit = _redact_list(callee_signatures)
+    had_redaction = had_redaction or hit
+    callee_docstrings, hit = _redact_list(callee_docstrings)
+    had_redaction = had_redaction or hit
 
     # Trim callee docstrings first under a token budget.
     if token_budget is not None:
@@ -293,10 +318,16 @@ def build_context(
 
     allowed_levels = load_level_policy().get(candidate.pattern.value, [])
 
-    in_scope = get_definitely_bound_names(module, candidate.anchor_line)
-    in_scope_variables = sorted(in_scope)
+    in_scope_variables, hit = _redact_list(
+        sorted(get_definitely_bound_names(module, candidate.anchor_line))
+    )
+    had_redaction = had_redaction or hit
 
-    similar_logs = _find_similar_logs(module, candidate.anchor_line, conventions)
+    similar_logs, hit = _redact_list(_find_similar_logs(module, candidate.anchor_line, conventions))
+    had_redaction = had_redaction or hit
+
+    if had_redaction:
+        return None
 
     return GenerationContext(
         candidate=candidate,

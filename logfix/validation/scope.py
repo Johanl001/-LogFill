@@ -33,6 +33,10 @@ def _extract_target_names(node: ast.AST) -> set[str]:
         names.update(_extract_target_names(node.value))
     elif isinstance(node, ast.NamedExpr):
         names.update(_extract_target_names(node.target))
+    elif isinstance(node, ast.MatchAs):
+        # `case _:` binds nothing; `case x:` binds x.
+        if node.name is not None:
+            names.add(node.name)
     return names
 
 
@@ -391,7 +395,8 @@ def _analyze_for(
         return bound, True
 
     if stmt.body:
-        body_start, body_end = _stmt_range(stmt.body[0])
+        body_start = _stmt_range(stmt.body[0])[0]
+        body_end = _stmt_range(stmt.body[-1])[1]
         if body_start <= anchor_line <= body_end:
             loop_bound = set(bound)
             loop_bound.update(_extract_target_names(stmt.target))
@@ -408,6 +413,13 @@ def _analyze_while(
     test_end = getattr(stmt.test, 'end_lineno', test_start)
     if test_start <= anchor_line <= test_end:
         return bound, True
+    if stmt.body:
+        body_start = _stmt_range(stmt.body[0])[0]
+        body_end = _stmt_range(stmt.body[-1])[1]
+        if body_start <= anchor_line <= body_end:
+            result = _analyze_block(stmt.body, set(bound), anchor_line)
+            if result is not None:
+                return result
     return bound, True
 
 
@@ -435,10 +447,12 @@ def _analyze_match(
 
     case_bounds: list[set[str]] = []
     for case in stmt.cases:
-        result = _analyze_block(case.body, set(bound), anchor_line)
+        case_bound = set(bound)
+        case_bound.update(_extract_target_names(case.pattern))
+        result = _analyze_block(case.body, case_bound, anchor_line)
         if result is not None:
             return result
-        case_bounds.append(set(bound))
+        case_bounds.append(case_bound)
 
     if case_bounds:
         post_match = set(bound)
@@ -462,10 +476,15 @@ def get_definitely_bound_names(module: ParsedModule, anchor_line: int) -> set[st
     bound = set(module_globals)
 
     func_info: FunctionInfo | None = None
+    func_span: int | None = None
     for f in module.functions:
         if f.start_line <= anchor_line <= f.end_line:
-            func_info = f
-            break
+            span = f.end_line - f.start_line
+            # Prefer the innermost (smallest-span) function containing the anchor,
+            # since an outer function's range also encloses any nested functions.
+            if func_span is None or span < func_span:
+                func_info = f
+                func_span = span
 
     if func_info is None:
         return bound

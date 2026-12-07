@@ -64,8 +64,8 @@ def discover_files(root_path: Path, config_path: Path | None = None) -> list[Sou
     _MAX_FILE_SIZE = 1_000_000
 
     # Load exclude patterns from various sources
-    gitignore_spec: pathspec.PathSpec | None = _load_gitignore_spec(root_path)  # type: ignore[type-arg]
-    logfix_spec: pathspec.PathSpec | None = _load_logfix_spec(root_path, config_path)  # type: ignore[type-arg]
+    gitignore_spec: pathspec.PathSpec | None = _load_gitignore_spec(root_path)
+    logfix_spec: pathspec.PathSpec | None = _load_logfix_spec(root_path, config_path)
 
     # Standard directory exclusions (skip walking these directories entirely)
     standard_exclude_dirs = {
@@ -142,7 +142,7 @@ def discover_files(root_path: Path, config_path: Path | None = None) -> list[Sou
     return files
 
 
-def _load_gitignore_spec(root_path: Path) -> pathspec.PathSpec | None:  # type: ignore[type-arg]
+def _load_gitignore_spec(root_path: Path) -> pathspec.PathSpec | None:
     """Load .gitignore patterns from root directory and all parents.
 
     Args:
@@ -182,10 +182,10 @@ def _load_gitignore_spec(root_path: Path) -> pathspec.PathSpec | None:  # type: 
     if not patterns:
         return None
 
-    return pathspec.PathSpec.from_lines('gitignore', patterns)
+    return pathspec.PathSpec.from_lines('gitwildmatch', patterns)
 
 
-def _load_logfix_spec(root_path: Path, config_path: Path | None) -> pathspec.PathSpec | None:  # type: ignore[type-arg]
+def _load_logfix_spec(root_path: Path, config_path: Path | None) -> pathspec.PathSpec | None:
     """Load exclude patterns from .logfix.yml.
 
     Args:
@@ -213,7 +213,7 @@ def _load_logfix_spec(root_path: Path, config_path: Path | None) -> pathspec.Pat
         if not exclude_patterns:
             return None
 
-        return pathspec.PathSpec.from_lines('gitignore', exclude_patterns)
+        return pathspec.PathSpec.from_lines('gitwildmatch', exclude_patterns)
     except Exception:
         # If we can't parse the config, continue without custom excludes
         return None

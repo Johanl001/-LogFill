@@ -124,6 +124,37 @@ def test_build_context_uses_conventions() -> None:
     assert ctx.conventions.logger_variable == 'logger'
 
 
+def test_build_context_skips_when_callee_docstring_has_secret() -> None:
+    source = (
+        'def helper():\n'
+        '    """Connect with token=abc123secret"""\n'
+        '    return 1\n'
+        '\n'
+        'def process():\n'
+        '    try:\n'
+        '        helper()\n'
+        '    except ValueError:\n'
+        '        pass\n'
+    )
+    mod = _module(source)
+    ctx = build_context(_candidate(anchor_line=7), mod, _conventions())
+    assert ctx is None
+
+
+def test_build_context_skips_when_similar_log_has_secret() -> None:
+    source = (
+        'def process():\n'
+        '    try:\n'
+        '        do_task()\n'
+        '    except ValueError:\n'
+        '        logger.error("task failed with token=abc123secret")\n'
+        '        pass\n'
+    )
+    mod = _module(source)
+    ctx = build_context(_candidate(anchor_line=3), mod, _conventions())
+    assert ctx is None
+
+
 def test_scan_and_redact_redacts_email() -> None:
     redacted, had = scan_and_redact('Contact admin@example.com for help')
     assert had is True

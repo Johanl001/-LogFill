@@ -136,3 +136,91 @@ def test_global_declared_variable_is_bound() -> None:
     module = _mod(_src('def foo():', '    global g', '    g = 1', '    pass'))
     names = get_definitely_bound_names(module, 4)
     assert 'g' in names
+
+
+def test_nested_function_parameter_is_bound_inside_inner() -> None:
+    module = _mod(
+        _src(
+            'def outer():',
+            '    def inner(inner_val):',
+            '        return inner_val',
+            '    pass',
+        )
+    )
+    names = get_definitely_bound_names(module, 3)
+    assert 'inner_val' in names
+
+
+def test_variable_bound_on_later_loop_body_statement() -> None:
+    module = _mod(
+        _src(
+            'def foo(items):',
+            '    for item in items:',
+            '        x = 1',
+            '        y = item + x',
+            '    pass',
+        )
+    )
+    names = get_definitely_bound_names(module, 4)
+    assert 'item' in names
+    assert 'x' in names
+
+
+def test_variable_assigned_in_while_body_is_bound_later_in_body() -> None:
+    module = _mod(
+        _src(
+            'def foo():',
+            '    while True:',
+            '        x = 1',
+            '        pass',
+            '    pass',
+        )
+    )
+    names = get_definitely_bound_names(module, 4)
+    assert 'x' in names
+
+
+def test_match_case_capture_bound_in_case_body() -> None:
+    module = _mod(
+        _src(
+            'def foo(value):',
+            '    match value:',
+            '        case 1:',
+            '            pass',
+            '        case x:',
+            '            use(x)',
+            '    pass',
+        )
+    )
+    names = get_definitely_bound_names(module, 6)
+    assert 'x' in names
+
+
+def test_match_case_capture_not_definite_after_match() -> None:
+    module = _mod(
+        _src(
+            'def foo(value):',
+            '    match value:',
+            '        case 1:',
+            '            pass',
+            '        case x:',
+            '            pass',
+            '    pass',
+        )
+    )
+    names = get_definitely_bound_names(module, 7)
+    assert 'x' not in names
+
+
+def test_scope_accepts_variable_bound_in_while_body() -> None:
+    module = _mod(
+        _src(
+            'def foo():',
+            '    while True:',
+            '        x = 1',
+            '        pass',
+            '    pass',
+        )
+    )
+    result = check_scope(_sug(['x']), module, anchor_line=4)
+    assert result.passed is True
