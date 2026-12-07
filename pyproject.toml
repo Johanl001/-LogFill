@@ -12,6 +12,8 @@ dependencies = [
     "tree-sitter-python>=0.22,<1",
     "pyyaml>=6.0,<7",
     "structlog>=24.0,<25",
+    "pathspec>=0.12,<1",
+    "jinja2>=3.1,<4",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +24,11 @@ dev = [
     "ruff>=0.4,<1",
     "mypy>=1.10,<2",
     "pre-commit>=3.7,<4",
+    "types-PyYAML>=6.0,<7",
 ]
+
+[tool.setuptools.packages.find]
+include = ["logfix*"]
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

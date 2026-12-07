@@ -270,6 +270,30 @@ def generate_suggestion(
         parsed = _parse_model_output(response.text)
 
         if isinstance(parsed, Suggestion):
+            if parsed.candidate_id != context.candidate.id:
+                # Reject suggestions whose candidate ID does not match the request.
+                mismatch_msg = (
+                    f'candidate_id {parsed.candidate_id!r} does not match requested '
+                    f'{context.candidate.id!r}'
+                )
+                if repair_info is None:
+                    return _attempt(system, user, repair_info=mismatch_msg)
+                _write_cassette(
+                    cache_key,
+                    {
+                        'suggestion': None,
+                        'skipped': False,
+                        'skip_reason': None,
+                        'error': mismatch_msg,
+                    },
+                )
+                return GenerateResult(
+                    candidate_id=context.candidate.id,
+                    suggestion=None,
+                    skipped=False,
+                    skip_reason=None,
+                    error=mismatch_msg,
+                )
             data = {
                 'candidate_id': parsed.candidate_id,
                 'level': parsed.level,
@@ -345,6 +369,15 @@ def generate_suggestions(
         }
         for future in as_completed(future_to_index):
             index = future_to_index[future]
-            results[index] = future.result()
+            try:
+                results[index] = future.result()
+            except Exception as exc:  # noqa: BLE001 - convert any client failure to a per-candidate error
+                results[index] = GenerateResult(
+                    candidate_id=contexts[index].candidate.id,
+                    suggestion=None,
+                    skipped=False,
+                    skip_reason=None,
+                    error=f'Generation failed: {exc}',
+                )
 
     return [results[i] for i in sorted(results)]

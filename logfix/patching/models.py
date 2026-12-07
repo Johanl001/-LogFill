@@ -12,3 +12,4 @@ class PatchRecord:
     lines_added: list[int] = field(default_factory=list)
     diff: str = ''
     applied: bool = False
+    rejection_reason: str | None = None

@@ -158,7 +158,11 @@ def test_multiple_suggestions_bottom_to_top() -> None:
     first = _suggestion(message_template='A: %s', variables=['items'])
     second = _suggestion(message_template='B: %s', variables=['items'])
     patched, records = apply_suggestions(
-        source, [(first, 1, 'before', None), (second, 5, 'before', None)]
+        source,
+        [
+            (first, 1, 'before', None, 'route_no_outcome'),
+            (second, 5, 'before', None, 'route_no_outcome'),
+        ],
     )
     assert len(records) == len([first, second])
     assert all(r.applied for r in records)
@@ -167,6 +171,25 @@ def test_multiple_suggestions_bottom_to_top() -> None:
     da_idx = patched.index('def a(items):')
     db_idx = patched.index('def b(items):')
     assert a_idx < da_idx < db_idx < b_idx
+    assert check_ast_invariant(source, patched).passed
+
+
+def test_apply_suggestions_rejects_invalid_suggestion() -> None:
+    source = 'def foo(x):\n    pass\n'
+    valid = _suggestion(message_template='OK: %s', variables=['x'])
+    invalid = _suggestion(message_template='error occurred', variables=[])
+    patched, records = apply_suggestions(
+        source,
+        [
+            (valid, 1, 'before', None, 'route_no_outcome'),
+            (invalid, 1, 'before', None, 'swallowed_exception'),
+        ],
+    )
+    assert len(records) == len([valid, invalid])
+    assert records[0].applied
+    assert not records[1].applied
+    assert records[1].rejection_reason is not None
+    assert 'logger.info("OK: %s", x)' in patched
     assert check_ast_invariant(source, patched).passed
 
 
@@ -269,3 +292,54 @@ def test_validate_and_apply_returns_validation_result() -> None:
     assert result.validation_result is not None
     assert result.validation_result.accepted is True
     assert len(result.validation_result.checks) > 0
+
+
+def test_insert_uses_configured_logger_variable() -> None:
+    source = 'def foo(x):\n    pass\n'
+    conventions = RepoConventions(library=LoggingLibrary.LOGGING, logger_variable='log')
+    patched, record = _apply_suggestion(
+        source,
+        _suggestion(variables=['x']),
+        anchor_line=1,
+        position='before',
+        conventions=conventions,
+    )
+    assert record.applied
+    assert 'log.info("Entry: %s", x)' in patched
+    assert 'import logging\nlog = logging.getLogger(__name__)' in patched
+    assert check_ast_invariant(source, patched, conventions=conventions).passed
+
+
+def test_local_logger_does_not_suppress_boilerplate() -> None:
+    source = 'def foo(x):\n    logger = logging.getLogger(__name__)\n    pass\n'
+    patched, record = _apply_suggestion(
+        source, _suggestion(variables=['x']), anchor_line=1, position='before'
+    )
+    assert record.applied
+    # The logger is local to the function, so module-level boilerplate is still required.
+    assert patched.count('import logging') == 1
+    assert 'logger = logging.getLogger(__name__)' in patched
+    assert check_ast_invariant(source, patched).passed
+
+
+def test_boilerplate_for_structlog() -> None:
+    source = 'def foo(x):\n    pass\n'
+    conventions = RepoConventions(library=LoggingLibrary.STRUCTLOG, logger_variable='logger')
+    patched, record = _apply_suggestion(
+        source, _suggestion(), anchor_line=1, position='before', conventions=conventions
+    )
+    assert record.applied
+    assert 'import structlog' in patched
+    assert 'logger = structlog.get_logger()' in patched
+    assert check_ast_invariant(source, patched, conventions=conventions).passed
+
+
+def test_boilerplate_for_loguru() -> None:
+    source = 'def foo(x):\n    pass\n'
+    conventions = RepoConventions(library=LoggingLibrary.LOGURU, logger_variable='logger')
+    patched, record = _apply_suggestion(
+        source, _suggestion(), anchor_line=1, position='before', conventions=conventions
+    )
+    assert record.applied
+    assert 'from loguru import logger' in patched
+    assert check_ast_invariant(source, patched, conventions=conventions).passed
