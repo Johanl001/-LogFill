@@ -37,6 +37,14 @@ Format:
 
 **Fix/Workaround:** Call `splitlines()` on both sources (no keepends/lineterm), then normalize every emitted line to end with `'\n'` before joining.
 
+## 2026-12-07: match/case capture patterns are ast.MatchAs, not ast.Name
+
+**Area:** `logfix/validation/scope.py` (`_extract_target_names`, `_analyze_match`)
+
+**What happened:** `_extract_target_names` only handled `ast.Name` assignment targets, so `case x:` capture patterns (`ast.MatchAs` with `name='x'`) bound nothing. Capture variables were wrongly rejected by the scope validator inside case bodies.
+
+**Fix/Workaround:** Add an `ast.MatchAs` branch that adds `node.name` when non-None (`case _:` binds nothing). Regression tests added in tests/logfix/validation/test_scope.py.
+
 ## 2026-10-31: Patcher draft test expectations were wrong
 
 **Area:** `tests/logfix/patching/test_apply.py`

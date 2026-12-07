@@ -3,8 +3,8 @@
 ## Status
 - Current phase: 3 (LLM generation)
 - Phase status: complete
-- Last green commit: cefa43b (phase3/scope-validation branch; push pending - git SSL cert issue)
-- Date of last session: 2026-12-06
+- Last green commit: b4776f6 (phase3/scope-validation branch; push pending - git SSL cert issue)
+- Date of last session: 2026-12-07
 
 ## Phase checklist
 - [x] Phase 0: bootstrap and agent files
@@ -38,15 +38,15 @@
 - [ ] Phase 8: dashboard, deploy, release
 
 ## Last session summary
-Completed Phase 3 (LLM generation). Fixed logfix/llm/client.py mypy/ruff issues. Built logfix/generation: context module (GenerationContext, build_context, secret redaction via scan_and_redact), versioned prompts (system.md/user.md via Jinja2), generator (generate_suggestion with one repair attempt + ThreadPoolExecutor orchestration + sha256 cassette cache). Added `suggest` CLI command that scans, builds contexts, generates suggestions, validates each via validate_suggestion, and reports accepted/rejected/skipped. Added 20 generation tests (context building, secret redaction, malicious-client guard where zero adversarial outputs survive, cassette replay, secret redaction before client call, repair attempts, model skip). `make check` fully green (ruff, mypy --strict, pytest) with 224 tests passing. Smoke-tested `logfix suggest tests/fixtures/repos/buggy_app --llm fake`.
+Verified Priority 2 scope fixes and finished the green baseline on phase3/scope-validation. logfix/validation/scope.py: analyze full loop-body range (not just first statement), analyze while bodies, bind match/case capture names, prefer innermost function by smallest span. logfix/generation/context.py: _enclosing_function now prefers the innermost function containing the anchor. Fixed _extract_target_names to bind ast.MatchAs capture names (`case x:`). Added 6 regression tests in tests/logfix/validation/test_scope.py (nested functions, later loop statements, while bodies, match/case captures). Full `make check` green: ruff, ruff format, mypy --strict, pytest — 255 tests passing. Committed all changes as b4776f6.
 
 ## Next action (exact)
-Push phase3/scope-validation to remote (commit cefa43b done locally; blocked by git SSL cert). Then start task #11 (structural AST invariant validator).
+Do NOT start Priority 3 (fix --dry-run workflow) or remaining Priority 2 items without user confirmation. Pending Priority 2 items: (a) reduce I/O-rule false positives in logfix/candidates/unlogged_io.py (_is_io_call, _find_try_io_candidates), (b) make config/discovery errors actionable in logfix/ingest/local.py (bare ValueError messages), (c) include warnings in JSON scan output in logfix/cli.py.
 
 ## Open questions and blockers
-- none
+- git push to remote blocked by SSL cert issue (pre-existing)
 
 ## Latest metrics
-- make check: green (ruff, mypy --strict, pytest)
-- Tests: 242 passing
+- make check: green (ruff, ruff format, mypy --strict, pytest)
+- Tests: 255 passing
 - CLI: scan, validate-suggestion, apply, suggest commands working
